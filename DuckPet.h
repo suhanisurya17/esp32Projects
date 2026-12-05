@@ -1,4 +1,4 @@
-// DuckPet.h  VERSION 5 (duck + water + tilt + sun & clouds + study timer)
+// DuckPet.h  VERSION 7 (study timer with play/pause and reset buttons)
 // Your duck floating on a pond, for the Waveshare
 // ESP32-S3-Touch-LCD-1.46 (412x412 round screen), LVGL v8.3.x.
 //
@@ -11,8 +11,9 @@
 //      Lvgl_Example1(); or lv_demo_widgets();) with:   duckpet::create();
 //
 // Study timer (pill at the top, progress ring around the edge):
-//   - Tap the timer        -> start / pause
-//   - Double-tap the timer -> reset to the full time
+//   - Play/pause button (or tap the time)  -> start / pause
+//   - Reset button (circle arrow)          -> back to the full time
+//   - Also works: double-tap the time, or press and hold it ~1 second
 //   - When it finishes, the duck celebrates; tap the timer to reset
 //   Change STUDY_MINUTES below for a different length.
 //
@@ -67,7 +68,8 @@ static const float GYRO_TRUST = 0.92f;  // 0..1, how much to trust the gyro vs t
 
 // ---------- study timer ----------
 static const int STUDY_MINUTES = 60;          // timer length
-static const uint32_t DOUBLE_TAP_MS = 350;    // two taps closer than this = reset
+static const uint32_t DOUBLE_TAP_MS = 500;    // two taps closer than this = reset
+static const uint32_t HOLD_RESET_MS = 900;    // press and hold this long = reset
 static const uint32_t COL_RING = 0xFFB13B;    // progress ring (duck orange)
 static const uint32_t COL_RING_DONE = 0x6CCB7A;
 static const uint32_t COL_TIMER_TEXT = 0x8A5A00;
@@ -124,7 +126,7 @@ static float roll = 0;                       // board tilt angle (radians), fuse
 static float waveBoost = 0;                  // extra wave height from sloshing / shaking
 static uint8_t imuAddr = 0;                  // 0 = no sensor found
 static float cloud1X = 40, cloud2X = 250;
-static const int SUN_X = 295, SUN_Y = 128;  // sun centre
+static const int SUN_X = 312, SUN_Y = 152;  // sun centre
 static int sunAngle = 0;
 static bool sunEyesClosed = false;
 static uint32_t sunBlinkAt = 0, sunBlinkEnd = 0;
@@ -424,10 +426,24 @@ static uint32_t tElapsed = 0, tStartedAt = 0, lastTimerTap = 0;
 static int lastShownSec = -1, celebrateHops = 0;
 static uint32_t nextCelebrate = 0;
 static lv_obj_t *timerPill, *timerLabel, *timerHint, *ring;
+static lv_obj_t *btnPlay, *btnReset, *playIcon;
+static bool holdingPill = false;
+static uint32_t holdStart = 0, flashEnd = 0, resetMsgEnd = 0;
+
+// Quick flash of the pill so you can see every tap was registered.
+static void pillFlash() {
+  lv_obj_set_style_bg_opa(timerPill, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(timerPill, lv_color_hex(0xFFE9A8), 0);
+  flashEnd = lv_tick_get() + 140;
+}
 
 static uint32_t timerTotalMs() { return (uint32_t)STUDY_MINUTES * 60000UL; }
 static uint32_t timerElapsedMs() {
   return tElapsed + (tState == T_RUNNING ? lv_tick_get() - tStartedAt : 0);
+}
+
+static void updatePlayIcon() {
+  lv_label_set_text(playIcon, tState == T_RUNNING ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
 }
 
 static void timerReset() {
@@ -435,16 +451,16 @@ static void timerReset() {
   tElapsed = 0;
   lastShownSec = -1;  // forces the display to refresh
   celebrateHops = 0;
-  lv_label_set_text(timerHint, "tap to start");
+  lv_label_set_text(timerHint, "reset!");
+  resetMsgEnd = lv_tick_get() + 1000;  // then it goes back to "tap to start"
+  Serial.println("DuckPet: timer reset");
   lv_obj_set_style_arc_color(ring, lv_color_hex(COL_RING), LV_PART_INDICATOR);
+  updatePlayIcon();
 }
 
-static void timerTap() {
+// Start, pause, or resume.
+static void timerToggle() {
   uint32_t now = lv_tick_get();
-  bool doubleTap = now - lastTimerTap < DOUBLE_TAP_MS;
-  lastTimerTap = doubleTap ? 0 : now;  // a third quick tap starts fresh
-  if (doubleTap) { timerReset(); return; }
-
   switch (tState) {
     case T_READY:
     case T_PAUSED:
@@ -461,9 +477,38 @@ static void timerTap() {
       timerReset();
       break;
   }
+  updatePlayIcon();
+}
+
+static void timerTap() {
+  uint32_t now = lv_tick_get();
+  pillFlash();
+  Serial.printf("DuckPet: timer tap (%lu ms since last)\n", (unsigned long)(now - lastTimerTap));
+  bool doubleTap = now - lastTimerTap < DOUBLE_TAP_MS;
+  lastTimerTap = doubleTap ? 0 : now;  // a third quick tap starts fresh
+  if (doubleTap) { timerReset(); return; }
+  timerToggle();
 }
 
 static void timerUpdate(uint32_t now) {
+  // Press-and-hold reset
+  if (holdingPill && now - holdStart > HOLD_RESET_MS) {
+    holdingPill = false;
+    lastTimerTap = 0;
+    timerReset();
+    pillFlash();
+  }
+  // Undo the tap flash / "reset!" message after a moment
+  if (flashEnd && now > flashEnd) {
+    flashEnd = 0;
+    lv_obj_set_style_bg_color(timerPill, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(timerPill, LV_OPA_80, 0);
+  }
+  if (resetMsgEnd && now > resetMsgEnd) {
+    resetMsgEnd = 0;
+    if (tState == T_READY) lv_label_set_text(timerHint, "tap to start");
+  }
+
   uint32_t total = timerTotalMs();
   uint32_t el = timerElapsedMs();
   if (tState == T_RUNNING && el >= total) {  // finished!
@@ -471,6 +516,7 @@ static void timerUpdate(uint32_t now) {
     tElapsed = total;
     el = total;
     lv_label_set_text(timerHint, "break time!");
+    updatePlayIcon();
     lv_obj_set_style_arc_color(ring, lv_color_hex(COL_RING_DONE), LV_PART_INDICATOR);
     celebrateHops = 3;
     nextCelebrate = now;
@@ -498,7 +544,21 @@ static bool hit(lv_obj_t *o, const lv_point_t &p, int pad) {
 static void onPress(lv_event_t *e) {
   lv_point_t p;
   lv_indev_get_point(lv_indev_get_act(), &p);
-  if (hit(timerPill, p, 12)) {  // timer gets first dibs
+  // Timer buttons get first dibs, then the rest of the timer pill.
+  if (hit(btnReset, p, 8)) {
+    timerReset();
+    pillFlash();
+    return;
+  }
+  if (hit(btnPlay, p, 8)) {
+    timerToggle();
+    pillFlash();
+    lastTimerTap = 0;
+    return;
+  }
+  if (hit(timerPill, p, 12)) {
+    holdingPill = true;
+    holdStart = lv_tick_get();
     timerTap();
     return;
   }
@@ -514,6 +574,8 @@ static void onPress(lv_event_t *e) {
     nextWander = lv_tick_get() + 6000;
   }
 }
+
+static void onRelease(lv_event_t *e) { holdingPill = false; }
 
 static void showDuckFrame() {
   lv_img_set_src(duckImg, eyesClosed ? &imgClosed[faceIdx] : &imgOpen[faceIdx]);
@@ -753,8 +815,8 @@ void create() {
 
   timerPill = lv_obj_create(scr);
   lv_obj_remove_style_all(timerPill);
-  lv_obj_set_size(timerPill, 140, 62);
-  lv_obj_align(timerPill, LV_ALIGN_TOP_MID, 0, 22);
+  lv_obj_set_size(timerPill, 156, 100);
+  lv_obj_align(timerPill, LV_ALIGN_TOP_MID, 0, 16);
   lv_obj_set_style_bg_color(timerPill, lv_color_hex(0xFFFFFF), 0);
   lv_obj_set_style_bg_opa(timerPill, LV_OPA_80, 0);
   lv_obj_set_style_radius(timerPill, 22, 0);
@@ -763,21 +825,38 @@ void create() {
   timerLabel = lv_label_create(timerPill);
   lv_obj_set_style_text_font(timerLabel, DUCKPET_TIMER_FONT, 0);
   lv_obj_set_style_text_color(timerLabel, lv_color_hex(COL_TIMER_TEXT), 0);
-  lv_obj_align(timerLabel, LV_ALIGN_CENTER, 0, -8);
+  lv_obj_align(timerLabel, LV_ALIGN_TOP_MID, 0, 6);
 
   timerHint = lv_label_create(timerPill);
   lv_obj_set_style_text_color(timerHint, lv_color_hex(COL_TIMER_TEXT), 0);
   lv_obj_set_style_text_opa(timerHint, LV_OPA_70, 0);
-  lv_obj_align(timerHint, LV_ALIGN_BOTTOM_MID, 0, -5);
+  lv_obj_align(timerHint, LV_ALIGN_TOP_MID, 0, 40);
+
+  // Two round buttons: play/pause and reset
+  btnPlay = blob(timerPill, 0, 0, 38, 38, 0xFFE9A8, LV_RADIUS_CIRCLE);
+  lv_obj_align(btnPlay, LV_ALIGN_BOTTOM_MID, -26, -6);
+  playIcon = lv_label_create(btnPlay);
+  lv_obj_set_style_text_color(playIcon, lv_color_hex(COL_TIMER_TEXT), 0);
+  lv_obj_center(playIcon);
+  btnReset = blob(timerPill, 0, 0, 38, 38, 0xFFE9A8, LV_RADIUS_CIRCLE);
+  lv_obj_align(btnReset, LV_ALIGN_BOTTOM_MID, 26, -6);
+  lv_obj_t *resetIcon = lv_label_create(btnReset);
+  lv_label_set_text(resetIcon, LV_SYMBOL_REFRESH);
+  lv_obj_set_style_text_color(resetIcon, lv_color_hex(COL_TIMER_TEXT), 0);
+  lv_obj_center(resetIcon);
   timerReset();
+  lv_label_set_text(timerHint, "tap to start");
+  resetMsgEnd = 0;
   timerUpdate(lv_tick_get());
 
   lv_obj_add_event_cb(scr, onPress, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(scr, onRelease, LV_EVENT_RELEASED, nullptr);
+  lv_obj_add_event_cb(scr, onRelease, LV_EVENT_PRESS_LOST, nullptr);
 
   // Version tag so you can tell this build is running (disappears after 3 s)
-  Serial.println("DuckPet v5 running (study timer)");
+  Serial.println("DuckPet v7 running");
   lv_obj_t *ver = lv_label_create(scr);
-  lv_label_set_text(ver, "DuckPet v5");
+  lv_label_set_text(ver, "DuckPet v7");
   lv_obj_set_style_text_color(ver, lv_color_hex(0x2A6FA8), 0);
   lv_obj_align(ver, LV_ALIGN_CENTER, 0, -30);
   lv_obj_del_delayed(ver, 3000);
