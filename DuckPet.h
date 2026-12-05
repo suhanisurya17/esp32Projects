@@ -1,8 +1,11 @@
-// DuckPet.h  VERSION 7 (study timer with play/pause and reset buttons)
+// DuckPet.h  VERSION 8 (duck + puppy, switch at the bottom)
 // Your duck floating on a pond, for the Waveshare
 // ESP32-S3-Touch-LCD-1.46 (412x412 round screen), LVGL v8.3.x.
 //
-// Files needed in the sketch folder:  DuckPet.h, DuckArt.h and SkyArt.h
+// Files needed in the sketch folder:  DuckPet.h, DuckArt.h, SkyArt.h and DogArt.h
+//
+// Two pets: tap the button at the bottom to switch between the duck on the
+// pond and the puppy walking on the grass. Your choice is remembered.
 //
 // How to use (inside Waveshare's LVGL_Arduino example):
 //   1. Put DuckPet.h and DuckArt.h in the same folder as LVGL_Arduino.ino
@@ -17,7 +20,13 @@
 //   - When it finishes, the duck celebrates; tap the timer to reset
 //   Change STUDY_MINUTES below for a different length.
 //
-// Touch controls:
+// Puppy controls:
+//   - Tap the puppy  -> it barks "Woof!" and hops
+//   - Tap the grass  -> zoomies! (runs fast for a few seconds)
+//   - Tap the sky    -> it turns around
+//   - Tilt the board -> it walks downhill, faster the more you tilt
+//
+// Duck controls:
 //   - Tap the duck   -> it hops, wiggles, says "Quack!" and splashes down
 //   - Tap the water  -> ripples spread out
 //   - Tap the sky    -> the duck swims toward that spot
@@ -41,6 +50,8 @@
 #include <Wire.h>
 #include "DuckArt.h"
 #include "SkyArt.h"
+#include "DogArt.h"
+#include <Preferences.h>
 
 namespace duckpet {
 
@@ -100,6 +111,28 @@ static const uint32_t COL_FOAM = 0xF0FAFF;
 // ---------- optional hooks ----------
 void (*onQuack)() = nullptr;
 
+// ---------- pets ----------
+enum PetMode { MODE_DUCK = 0, MODE_DOG = 1 };
+static PetMode petMode = MODE_DUCK;
+static lv_obj_t *duckLayer, *dogLayer, *switchBtn, *switchLabel;
+static Preferences prefs;
+
+// Puppy scene
+static const int GROUND_Y = 300;           // top edge of the grass
+static const int DOG_FEET = 101;           // where the paws are inside the dog art
+static const int DOG_HOP_LEN = 16;
+static const int N_HILLS = 3, N_TUFTS_BACK = 10, N_TUFTS_FIELD = 8, N_FLOWERS = 7, N_TUFTS_FRONT = 4;
+static lv_img_dsc_t imgDog[5][2];          // walkA, stand, walkB, blink, bark  x  right/left
+enum { DOG_A = 0, DOG_N = 1, DOG_B = 2, DOG_BLINKF = 3, DOG_BARKF = 4 };
+static lv_img_dsc_t imgTail[2], imgTuft, imgFlowerPink, imgFlowerWhite;
+static lv_obj_t *dogImg, *tailImg, *dogShadow;
+struct Scroller { lv_obj_t *o; float baseX; int y; float par; int w; };
+static Scroller hills[N_HILLS], tufts[N_TUFTS_BACK + N_TUFTS_FIELD], flowers[N_FLOWERS], frontTufts[N_TUFTS_FRONT];
+static float worldX = 0, dogSpeed = 0, walkPhase = 0;
+static int dogDir = 1, dogHop = -1, dogFrame = DOG_N;
+static bool dogIdle = false, dogBlinking = false;
+static uint32_t dogIdleUntil = 0, dogNextIdle = 0, zoomiesUntil = 0, dogBlinkAt = 0, dogBlinkEnd = 0;
+
 // ---------- state ----------
 static lv_obj_t *scr, *duckImg, *reflImg, *bubble, *backCv, *frontCv;
 static lv_obj_t *sunRays, *sunFace, *cloud1, *cloud2;
@@ -149,14 +182,18 @@ static lv_obj_t *blob(lv_obj_t *parent, int x, int y, int w, int h, uint32_t col
 }
 
 // Build an LVGL image from plain RGBA art (sun, clouds).
-static bool buildArt(lv_img_dsc_t *d, const uint8_t *rgba, int w, int h) {
+static bool buildArt(lv_img_dsc_t *d, const uint8_t *rgba, int w, int h, bool mirror = false) {
   const int px = LV_IMG_PX_SIZE_ALPHA_BYTE;
   uint8_t *buf = (uint8_t *)heap_caps_malloc(w * h * px, MALLOC_CAP_SPIRAM);
   if (!buf) return false;
-  for (int i = 0; i < w * h; i++) {
-    lv_color_t c = lv_color_make(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
-    memcpy(buf + i * px, &c, sizeof(lv_color_t));
-    buf[i * px + px - 1] = rgba[i * 4 + 3];
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      const uint8_t *s = rgba + (y * w + (mirror ? w - 1 - x : x)) * 4;
+      uint8_t *o = buf + (y * w + x) * px;
+      lv_color_t c = lv_color_make(s[0], s[1], s[2]);
+      memcpy(o, &c, sizeof(lv_color_t));
+      o[px - 1] = s[3];
+    }
   }
   memset(d, 0, sizeof(*d));
   d->header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
@@ -167,8 +204,8 @@ static bool buildArt(lv_img_dsc_t *d, const uint8_t *rgba, int w, int h) {
   return true;
 }
 
-static lv_obj_t *artImg(const lv_img_dsc_t *d) {
-  lv_obj_t *o = lv_img_create(scr);
+static lv_obj_t *artImg(const lv_img_dsc_t *d, lv_obj_t *parent = nullptr) {
+  lv_obj_t *o = lv_img_create(parent ? parent : scr);
   lv_img_set_src(o, d);
   lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
   return o;
@@ -265,7 +302,7 @@ static void drawLayer(uint8_t *buf, int x0, int w, int top, int h, const int16_t
   }
 }
 
-static void quack(const char *text = "Quack!");
+static void quack(const char *text = nullptr);
 
 // ---------- motion sensor ----------
 static bool imuWrite(uint8_t reg, uint8_t val) {
@@ -347,7 +384,9 @@ static void imuUpdate(float dt) {
 
 // ---------- reactions ----------
 static void quack(const char *text) {
-  if (hopFrame < 0) hopFrame = 0;
+  if (!text) text = (petMode == MODE_DOG) ? "Woof!" : "Quack!";
+  if (petMode == MODE_DOG) { if (dogHop < 0) dogHop = 0; }
+  else if (hopFrame < 0) hopFrame = 0;
   lv_label_set_text(bubble, text);
   lv_obj_clear_flag(bubble, LV_OBJ_FLAG_HIDDEN);
   bubbleEnd = lv_tick_get() + 1200;
@@ -528,12 +567,16 @@ static void timerUpdate(uint32_t now) {
     lv_label_set_text_fmt(timerLabel, "%02d:%02d", sec / 60, sec % 60);
     lv_arc_set_value(ring, tState == T_DONE ? 1000 : (int)((uint64_t)remain * 1000 / total));
   }
-  if (celebrateHops > 0 && now >= nextCelebrate && hopFrame < 0) {
+  bool hopping = (petMode == MODE_DOG) ? dogHop >= 0 : hopFrame >= 0;
+  if (celebrateHops > 0 && now >= nextCelebrate && !hopping) {
     quack("Break time!");
     celebrateHops--;
     nextCelebrate = now + 900;
   }
 }
+
+static void switchPet();
+static void dogTurn(int dir);
 
 static bool hit(lv_obj_t *o, const lv_point_t &p, int pad) {
   lv_area_t a;
@@ -560,6 +603,16 @@ static void onPress(lv_event_t *e) {
     holdingPill = true;
     holdStart = lv_tick_get();
     timerTap();
+    return;
+  }
+  if (hit(switchBtn, p, 8)) {
+    switchPet();
+    return;
+  }
+  if (petMode == MODE_DOG) {
+    if (hit(dogImg, p, -8)) quack("Woof!");
+    else if (p.y > GROUND_Y) zoomiesUntil = lv_tick_get() + 3500;  // zoomies!
+    else dogTurn(-dogDir);
     return;
   }
   bool onDuck = hit(duckImg, p, -10);
@@ -595,11 +648,8 @@ static void drawFront() {
   lv_obj_invalidate(frontCv);
 }
 
-// ---------- every frame ----------
-static void tick(lv_timer_t *) {
-  uint32_t now = lv_tick_get();
-  t += FRAME_MS / 1000.0f;
-
+// ---------- every frame: duck scene ----------
+static void duckUpdate(uint32_t now) {
   if (now > nextWander) {
     targetX = random(90, SCR - 90);
     nextWander = now + random(4000, 9000);
@@ -607,8 +657,6 @@ static void tick(lv_timer_t *) {
 
   // Water physics: the surface wants to stay level with real gravity, so on
   // screen it tips opposite to the board. A spring + damping gives the slosh.
-  float dt = FRAME_MS / 1000.0f;
-  imuUpdate(dt);
   float target = constrain(tanf(roll) + manualTilt * MAX_SLOPE, -MAX_SLOPE, MAX_SLOPE);
   slopeVel += (target - slope) * 0.08f;  // spring: pulls toward level
   slopeVel *= 0.90f;                     // damping: lower = sloshier
@@ -667,8 +715,6 @@ static void tick(lv_timer_t *) {
     if (now > bubbleEnd) lv_obj_add_flag(bubble, LV_OBJ_FLAG_HIDDEN);
   }
 
-  timerUpdate(now);
-
   // Blink.
   if (!eyesClosed && now > nextBlink) {
     eyesClosed = true;
@@ -680,6 +726,14 @@ static void tick(lv_timer_t *) {
     nextBlink = now + random(2500, 6500);
   }
 
+  computeSurfaces();
+  drawLayer(backBuf, 0, SCR, WATER_TOP, WATER_H, surf1, foam);
+  drawFront();
+  lv_obj_invalidate(backCv);
+}
+
+// ---------- every frame: sky (shared by both pets) ----------
+static void skyUpdate(uint32_t now) {
   // Sun: rays turn slowly, the face bobs gently and blinks now and then.
   sunAngle = (sunAngle + 3) % 3600;  // 0.3 degrees per frame
   lv_img_set_angle(sunRays, sunAngle);
@@ -703,11 +757,172 @@ static void tick(lv_timer_t *) {
   if (cloud2X > SCR + 10) cloud2X = -CLOUD_SMALL_W - 10;
   lv_obj_set_pos(cloud1, (int)cloud1X, 118 + (int)lroundf(5.0f * sinf(t * 0.7f)));
   lv_obj_set_pos(cloud2, (int)cloud2X, 72 + (int)lroundf(3.0f * sinf(t * 0.5f + 1.3f)));
+}
 
-  computeSurfaces();
-  drawLayer(backBuf, 0, SCR, WATER_TOP, WATER_H, surf1, foam);
-  drawFront();
-  lv_obj_invalidate(backCv);
+// ---------- puppy scene ----------
+static float wrapf(float v, float w) { v = fmodf(v, w); return v < 0 ? v + w : v; }
+
+static void placeScroller(Scroller &s, float wrapW) {
+  float x = wrapf(s.baseX - worldX * s.par, wrapW) - (wrapW - SCR) / 2;
+  lv_obj_set_pos(s.o, (int)x - s.w / 2, s.y);
+}
+
+static void showDogFrame(int f) {
+  dogFrame = f;
+  lv_img_set_src(dogImg, &imgDog[f][dogDir > 0 ? 0 : 1]);
+}
+
+static void dogTurn(int dir) {
+  if (dir == dogDir) return;
+  dogDir = dir;
+  lv_img_set_src(tailImg, &imgTail[dogDir > 0 ? 0 : 1]);
+  if (dogDir > 0) {  // tail sits on the dog's back end
+    lv_img_set_pivot(tailImg, TAIL_W - 6, TAIL_H - 6);
+  } else {
+    lv_img_set_pivot(tailImg, 6, TAIL_H - 6);
+  }
+  showDogFrame(dogFrame);
+}
+
+static void dogUpdate(uint32_t now) {
+  // Tilt: walk downhill, faster the steeper it is.
+  float tiltS = tanf(roll) + manualTilt * 0.5f;
+  bool tilted = fabsf(tiltS) > 0.12f;
+  if (tilted) dogTurn(tiltS > 0 ? 1 : -1);
+
+  // Every so often, stop for a little sniff / tail wag.
+  bool zoomies = now < zoomiesUntil;
+  if (!dogIdle && now > dogNextIdle && !tilted && !zoomies) {
+    dogIdle = true;
+    dogIdleUntil = now + random(2500, 4500);
+  }
+  if (dogIdle && (now > dogIdleUntil || tilted || zoomies)) {
+    dogIdle = false;
+    dogNextIdle = now + random(9000, 16000);
+  }
+
+  float target = dogIdle ? 0.0f : zoomies ? 4.2f : 1.4f + fabsf(tiltS) * 3.0f;
+  if (dogHop >= 0) target = 0;
+  dogSpeed += (target - dogSpeed) * 0.10f;
+  worldX += dogSpeed * dogDir;
+
+  // Walk cycle: legs A, together, legs B, together
+  float hop = 0;
+  if (dogHop >= 0) {
+    hop = -sinf((float)M_PI * dogHop / DOG_HOP_LEN) * 30.0f;
+    if (dogFrame != DOG_BARKF) showDogFrame(DOG_BARKF);
+    if (++dogHop > DOG_HOP_LEN) { dogHop = -1; showDogFrame(DOG_N); }
+  } else if (dogSpeed > 0.25f) {
+    walkPhase += dogSpeed * 0.085f;
+    static const int cycle[4] = {DOG_A, DOG_N, DOG_B, DOG_N};
+    int f = cycle[((int)walkPhase) & 3];
+    if (f != dogFrame) showDogFrame(f);
+    if (f == DOG_N) hop = -2;  // body rises as the legs pass under it
+  } else {
+    // Standing: blink now and then
+    if (!dogBlinking && now > dogBlinkAt) { dogBlinking = true; dogBlinkEnd = now + 170; showDogFrame(DOG_BLINKF); }
+    else if (dogBlinking && now > dogBlinkEnd) { dogBlinking = false; dogBlinkAt = now + random(2500, 6000); showDogFrame(DOG_N); }
+    else if (!dogBlinking && dogFrame != DOG_N) showDogFrame(DOG_N);
+  }
+
+  int dx = SCR / 2 - DOG_W / 2;
+  int dy = GROUND_Y + 14 - DOG_FEET + (int)hop;
+  lv_obj_set_pos(dogImg, dx, dy);
+  // Tail: happy fast wag when standing or barking, slower while walking
+  bool happy = dogIdle || dogHop >= 0 || dogSpeed < 0.3f;
+  int wag = (int)(sinf(t * (happy ? 16.0f : 8.0f)) * (happy ? 220.0f : 130.0f));
+  lv_img_set_angle(tailImg, wag < 0 ? wag + 3600 : wag);
+  if (dogDir > 0) lv_obj_set_pos(tailImg, dx + 32 - (TAIL_W - 6), dy + 52 - (TAIL_H - 6));
+  else lv_obj_set_pos(tailImg, dx + (DOG_W - 32) - 6, dy + 52 - (TAIL_H - 6));
+  // Shadow shrinks when hopping
+  int sw = 84 + (int)(hop * 0.8f);
+  lv_obj_set_size(dogShadow, sw, 12);
+  lv_obj_set_pos(dogShadow, SCR / 2 - sw / 2 + dogDir * 4, GROUND_Y + 8);
+
+  // Scroll the world (things closer to you move faster)
+  for (auto &h : hills) placeScroller(h, 820);
+  for (auto &g : tufts) placeScroller(g, 500);
+  for (auto &f : flowers) placeScroller(f, 500);
+  for (auto &g : frontTufts) placeScroller(g, 500);
+
+  // Speech bubble near the puppy's head
+  if (!lv_obj_has_flag(bubble, LV_OBJ_FLAG_HIDDEN)) {
+    int bx = (dogDir > 0) ? SCR / 2 + 30 : SCR / 2 - 100;
+    lv_obj_set_pos(bubble, bx, dy - 22);
+    if (now > bubbleEnd) lv_obj_add_flag(bubble, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+static void buildDogScene() {
+  dogLayer = lv_obj_create(scr);
+  lv_obj_remove_style_all(dogLayer);
+  lv_obj_set_size(dogLayer, SCR, SCR);
+  lv_obj_clear_flag(dogLayer, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+  // Rolling hills far away (slow), then the meadow
+  for (int i = 0; i < N_HILLS; i++) {
+    int r = 150 + 30 * (i % 2);
+    hills[i] = {blob(dogLayer, 0, 0, 2 * r, 2 * r, i % 2 ? 0xA8DE8A : 0xBCE7A0, LV_RADIUS_CIRCLE),
+                (float)(i * 280 + 60), GROUND_Y - 50 - 10 * (i % 2), 0.35f, 2 * r};
+  }
+  lv_obj_t *ground = blob(dogLayer, 0, GROUND_Y, SCR, SCR - GROUND_Y, 0x9BDB76, 0);
+  lv_obj_set_style_bg_grad_color(ground, lv_color_hex(0x5DAA4A), 0);
+  lv_obj_set_style_bg_grad_dir(ground, LV_GRAD_DIR_VER, 0);
+
+  // Grass tufts along the edge and in the field, flowers dotted around
+  int n = 0;
+  for (int i = 0; i < N_TUFTS_BACK; i++, n++)
+    tufts[n] = {artImg(&imgTuft, dogLayer), (float)(i * 50 + random(0, 20)), GROUND_Y - TUFT_H + 6, 1.0f, TUFT_W};
+  for (int i = 0; i < N_TUFTS_FIELD; i++, n++) {
+    int y = random(GROUND_Y + 30, SCR - 40);
+    tufts[n] = {artImg(&imgTuft, dogLayer), (float)random(0, 500), y, 1.0f + (y - GROUND_Y) / 160.0f, TUFT_W};
+  }
+  for (int i = 0; i < N_FLOWERS; i++) {
+    int y = random(GROUND_Y + 22, SCR - 50);
+    flowers[i] = {artImg(i % 2 ? &imgFlowerWhite : &imgFlowerPink, dogLayer), (float)(i * 72 + random(0, 30)), y,
+                  1.0f + (y - GROUND_Y) / 160.0f, FLOWER_W};
+  }
+
+  // Puppy: shadow, tail (behind the body), body
+  dogShadow = blob(dogLayer, 0, 0, 84, 12, 0x3F7F34, LV_RADIUS_CIRCLE);
+  lv_obj_set_style_bg_opa(dogShadow, LV_OPA_30, 0);
+  tailImg = artImg(&imgTail[0], dogLayer);
+  lv_img_set_pivot(tailImg, TAIL_W - 6, TAIL_H - 6);
+  dogImg = artImg(&imgDog[DOG_N][0], dogLayer);
+
+  // A few tufts in front of the paws for depth
+  for (int i = 0; i < N_TUFTS_FRONT; i++)
+    frontTufts[i] = {artImg(&imgTuft, dogLayer), (float)(i * 125 + 40), GROUND_Y + 2, 1.15f, TUFT_W};
+
+  dogNextIdle = lv_tick_get() + 8000;
+  dogBlinkAt = lv_tick_get() + 2000;
+}
+
+// ---------- switching pets ----------
+static void applyMode() {
+  bool dog = petMode == MODE_DOG;
+  if (dog) { lv_obj_add_flag(duckLayer, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(dogLayer, LV_OBJ_FLAG_HIDDEN); }
+  else { lv_obj_add_flag(dogLayer, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(duckLayer, LV_OBJ_FLAG_HIDDEN); }
+  lv_label_set_text(switchLabel, dog ? LV_SYMBOL_LOOP "  Duck" : LV_SYMBOL_LOOP "  Puppy");
+  lv_obj_add_flag(bubble, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void switchPet() {
+  petMode = (petMode == MODE_DUCK) ? MODE_DOG : MODE_DUCK;
+  prefs.putUChar("pet", (uint8_t)petMode);  // remembered after power-off
+  applyMode();
+  Serial.printf("DuckPet: switched to %s\n", petMode == MODE_DOG ? "puppy" : "duck");
+}
+
+// ---------- every frame ----------
+static void tick(lv_timer_t *) {
+  uint32_t now = lv_tick_get();
+  t += FRAME_MS / 1000.0f;
+  imuUpdate(FRAME_MS / 1000.0f);
+  timerUpdate(now);
+  skyUpdate(now);
+  if (petMode == MODE_DOG) dogUpdate(now);
+  else duckUpdate(now);
 }
 
 // ---------- public API ----------
@@ -732,6 +947,14 @@ void create() {
   ok &= buildArt(&imgSunClosed, SUN_FACE_CLOSED, SUN_ART_SIZE, SUN_ART_SIZE);
   ok &= buildArt(&imgCloudBig, CLOUD_BIG, CLOUD_BIG_W, CLOUD_BIG_H);
   ok &= buildArt(&imgCloudSmall, CLOUD_SMALL, CLOUD_SMALL_W, CLOUD_SMALL_H);
+  const uint8_t *dogArt[5] = {DOG_WALK_A, DOG_STAND, DOG_WALK_B, DOG_BLINK, DOG_BARK};
+  for (int f = 0; f < 5; f++)
+    for (int m = 0; m < 2; m++) ok &= buildArt(&imgDog[f][m], dogArt[f], DOG_W, DOG_H, m == 1);
+  ok &= buildArt(&imgTail[0], DOG_TAIL, TAIL_W, TAIL_H);
+  ok &= buildArt(&imgTail[1], DOG_TAIL, TAIL_W, TAIL_H, true);
+  ok &= buildArt(&imgTuft, GRASS_TUFT, TUFT_W, TUFT_H);
+  ok &= buildArt(&imgFlowerPink, FLOWER_PINK, FLOWER_W, FLOWER_H);
+  ok &= buildArt(&imgFlowerWhite, FLOWER_WHITE, FLOWER_W, FLOWER_H);
   size_t bsz = LV_CANVAS_BUF_SIZE_TRUE_COLOR_ALPHA(SCR, WATER_H);
   size_t fsz = LV_CANVAS_BUF_SIZE_TRUE_COLOR_ALPHA(FRONT_W, FRONT_H);
   backBuf = (uint8_t *)heap_caps_malloc(bsz, MALLOC_CAP_SPIRAM);
@@ -767,23 +990,32 @@ void create() {
   sunBlinkAt = lv_tick_get() + 3000;
 
   // Layers, back to front: back water, duck, front wave, reflection
-  backCv = lv_canvas_create(scr);
+  // Duck scene lives in its own layer so it can be hidden for the puppy
+  duckLayer = lv_obj_create(scr);
+  lv_obj_remove_style_all(duckLayer);
+  lv_obj_set_size(duckLayer, SCR, SCR);
+  lv_obj_clear_flag(duckLayer, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+  backCv = lv_canvas_create(duckLayer);
   lv_canvas_set_buffer(backCv, backBuf, SCR, WATER_H, LV_IMG_CF_TRUE_COLOR_ALPHA);
   lv_obj_set_pos(backCv, 0, WATER_TOP);
 
-  duckImg = lv_img_create(scr);
+  duckImg = lv_img_create(duckLayer);
   lv_img_set_src(duckImg, &imgOpen[0]);
   lv_img_set_pivot(duckImg, DUCK_W / 2, DUCK_WATERLINE);
   lv_img_set_antialias(duckImg, true);
 
-  frontCv = lv_canvas_create(scr);
+  frontCv = lv_canvas_create(duckLayer);
   lv_canvas_set_buffer(frontCv, frontBuf, FRONT_W, FRONT_H, LV_IMG_CF_TRUE_COLOR_ALPHA);
 
-  reflImg = lv_img_create(scr);
+  reflImg = lv_img_create(duckLayer);
+
   lv_img_set_src(reflImg, &imgRefl[0]);
 
   lv_obj_t *layers[] = {backCv, duckImg, frontCv, reflImg};
   for (lv_obj_t *o : layers) lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+
+  buildDogScene();
 
   // Speech bubble
   bubble = lv_label_create(scr);
@@ -849,14 +1081,31 @@ void create() {
   resetMsgEnd = 0;
   timerUpdate(lv_tick_get());
 
+  // Pet switch button at the bottom
+  switchBtn = lv_obj_create(scr);
+  lv_obj_remove_style_all(switchBtn);
+  lv_obj_set_size(switchBtn, 112, 36);
+  lv_obj_align(switchBtn, LV_ALIGN_BOTTOM_MID, 0, -26);
+  lv_obj_set_style_bg_color(switchBtn, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_opa(switchBtn, LV_OPA_80, 0);
+  lv_obj_set_style_radius(switchBtn, 18, 0);
+  lv_obj_clear_flag(switchBtn, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+  switchLabel = lv_label_create(switchBtn);
+  lv_obj_set_style_text_color(switchLabel, lv_color_hex(COL_TIMER_TEXT), 0);
+  lv_obj_center(switchLabel);
+
+  prefs.begin("duckpet", false);
+  petMode = (PetMode)prefs.getUChar("pet", MODE_DUCK);
+  applyMode();
+
   lv_obj_add_event_cb(scr, onPress, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(scr, onRelease, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(scr, onRelease, LV_EVENT_PRESS_LOST, nullptr);
 
   // Version tag so you can tell this build is running (disappears after 3 s)
-  Serial.println("DuckPet v7 running");
+  Serial.println("DuckPet v8 running");
   lv_obj_t *ver = lv_label_create(scr);
-  lv_label_set_text(ver, "DuckPet v7");
+  lv_label_set_text(ver, "DuckPet v8");
   lv_obj_set_style_text_color(ver, lv_color_hex(0x2A6FA8), 0);
   lv_obj_align(ver, LV_ALIGN_CENTER, 0, -30);
   lv_obj_del_delayed(ver, 3000);
